@@ -1,0 +1,7 @@
+streamlit
+requests
+python-chess
+pypdf
+scikit-learn
+numpy
+openai>=1.0.0
