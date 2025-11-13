@@ -1,336 +1,295 @@
-# app.py
-# A lightweight Streamlit web app that assists chess coaches with:
-# 1) Personal notes search (upload .txt/.md/.pdf) with semantic-ish keyword search
-# 2) Opening Explorer lookup via Lichess Opening Explorer API (/masters and /lichess)
-# 3) Quick-practical tips generation (rule-based) + optional LLM if OPENAI_API_KEY provided
-# 4) Board visualization from FEN/PGN using python-chess SVG
-#
-# Run:  streamlit run app.py
-# Python: 3.10+
-#
-# Requirements (put these in requirements.txt):
-# streamlit
-# requests
-# python-chess
-# pypdf
-# scikit-learn
-# numpy
-# (optional) openai>=1.0.0
-#
-# NOTE: Internet lookup uses Lichess public Opening Explorer (explorer.lichess.ovh).
-# Docs: https://lichess.org/api#tag/Opening-Explorer
-
-import io
-import os
-import re
-import json
-import time
-import base64
-import textwrap
-import requests
 import streamlit as st
-import numpy as np
-from typing import List, Dict, Tuple, Optional
-
+import pandas as pd
+import requests
 import chess
-import chess.pgn
 import chess.svg
-
-from pypdf import PdfReader
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
-
-# -----------------------------
-# Utilities
-# -----------------------------
-LICHESS_EXPLORER_BASE = "https://explorer.lichess.ovh"
-
-@st.cache_data(show_spinner=False)
-def extract_text_from_pdf(file_bytes: bytes) -> str:
-    reader = PdfReader(io.BytesIO(file_bytes))
-    texts = []
-    for page in reader.pages:
-        try:
-            texts.append(page.extract_text() or "")
-        except Exception:
-            pass
-    return "\n\n".join(texts)
-
-@st.cache_data(show_spinner=False)
-def build_tfidf_index(docs: List[str]):
-    vectorizer = TfidfVectorizer(stop_words="english")
-    X = vectorizer.fit_transform(docs)
-    return vectorizer, X
-
-def top_k_similar(query: str, vectorizer, X, docs: List[str], k: int = 5):
-    if not query.strip():
-        return []
-    qv = vectorizer.transform([query])
-    sims = cosine_similarity(qv, X).ravel()
-    idx = np.argsort(-sims)[:k]
-    return [(int(i), float(sims[i]), docs[int(i)]) for i in idx]
-
-def fen_from_moves(moves_san: str) -> Optional[str]:
-    """Take a SAN string like '1.e4 e5 2.Nf3 Nc6 3.Bb5' or simple 'e4 e5 Nf3 Nc6' and return final FEN."""
-    board = chess.Board()
-    tokens = re.split(r"\s+", moves_san.strip())
-    # Strip move numbers and ellipses
-    clean = [t for t in tokens if not re.match(r"^\d+\.*$|^\d+\.\.{3}$", t)]
-    try:
-        for san in clean:
-            if not san:
-                continue
-            # allow SAN or UCI
-            if re.fullmatch(r"[a-h][1-8][a-h][1-8][qrbn]?", san):
-                move = chess.Move.from_uci(san)
-            else:
-                move = board.parse_san(san)
-            if move not in board.legal_moves:
-                # If SAN parsing created illegal move, parse as UCI
-                if isinstance(move, chess.Move) and move in board.legal_moves:
-                    pass
-            board.push(move)
-        return board.fen()
-    except Exception:
-        return None
-
-@st.cache_data(show_spinner=False)
-def fetch_lichess_explorer(endpoint: str, params: Dict) -> Dict:
-    """Call Lichess Opening Explorer endpoints: /masters, /lichess, /player"""
-    url = f"{LICHESS_EXPLORER_BASE}/{endpoint.lstrip('/')}"
-    r = requests.get(url, params=params, timeout=10)
-    r.raise_for_status()
-    return r.json()
-
-def render_board_svg(board: chess.Board, lastmove: Optional[chess.Move] = None) -> None:
-    svg = chess.svg.board(board=board, lastmove=lastmove, coordinates=True)
-    b64 = base64.b64encode(svg.encode("utf-8")).decode("utf-8")
-    st.markdown(
-        f"""
-        <div style='display:flex;justify-content:center;'>
-          <img src='data:image/svg+xml;base64,{b64}' width='420'>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+import streamlit.components.v1 as components
+from openai import OpenAI
+from utils.db_utils import (
+    init_db, add_student, get_students, delete_student,
+    add_repertoire, get_repertoires, delete_repertoire
+)
+from utils.engine_utils import analyze_fen
+from utils.ai_utils import explain_move
 
 # -----------------------------
-# Sidebar
+# 🧭 App Configuration
 # -----------------------------
 st.set_page_config(page_title="Chess Coach Copilot", page_icon="♟️", layout="wide")
 
-st.sidebar.title("♟️ Chess Coach Copilot")
-st.sidebar.caption("Assistant for lessons: notes, openings lookup, quick tips.")
-
-with st.sidebar.expander("Settings", expanded=True):
-    use_masters = st.toggle("Use Masters DB (Opening Explorer)", value=True)
-    use_lichess = st.toggle("Use Lichess DB (by rating/speed)", value=False)
-    speeds = st.multiselect("Speeds (Lichess)", ["bullet","blitz","rapid","classical"], default=["blitz","rapid","classical"])    
-    ratings = st.multiselect("Ratings buckets (Lichess)", ["0","1000","1200","1400","1600","1800","2000","2200","2500"], default=["1600","1800","2000","2200"])    
-    openai_api_key = st.text_input("Optional: OPENAI_API_KEY (for richer tips)", type="password")
+st.sidebar.title("♟️ Chess Coach Copilot — AI Coach")
+st.sidebar.markdown("Smart chess assistant for coaches and players.")
+openai_api_key = st.sidebar.text_input("🔑 OpenAI API Key (optional)", type="password")
 
 # -----------------------------
-# Tabs
+# 🧱 Main Tabs
 # -----------------------------
-TAB1, TAB2, TAB3, TAB4 = st.tabs(["📓 Prep Notes", "🧭 Opening Explorer", "💡 Coach Tips", "🧪 Board / PGN"])
+TAB1, TAB2, TAB3, TAB4, TAB5, TAB6, TAB7 = st.tabs([
+    "📓 Prep Notes",
+    "🧭 Opening Explorer",
+    "💡 Coach Tips",
+    "🧪 Board / PGN",
+    "🧍 Students & Repertoires",
+    "📖 AI Lesson Planner",
+    "📘 About"
+])
 
-# -----------------------------
-# Tab 1: Prep Notes (Upload & search)
-# -----------------------------
+
+# =====================================================
+# 🧩 TAB 1: Prep Notes (Phase 1)
+# =====================================================
 with TAB1:
-    st.subheader("Prep Notes: upload your lesson material and search it fast")
-    st.write("Upload .txt / .md / .pdf (PGN coming via Tab 4). We'll index locally for quick retrieval during class.")
+    st.header("📓 Opening / Preparation Notes")
+    uploaded_file = st.file_uploader("Upload a text file or PGN with notes", type=["txt", "pgn"])
+    if uploaded_file:
+        content = uploaded_file.read().decode("utf-8")
+        st.text_area("Your Notes", content, height=300)
 
-    uploaded = st.file_uploader("Upload files", type=["txt","md","pdf"], accept_multiple_files=True)
+    st.markdown("Save notes for your prep, upload future games, or annotate lines.")
 
-    if uploaded:
-        docs = []
-        names = []
-        for f in uploaded:
-            names.append(f.name)
-            if f.type == "application/pdf" or f.name.lower().endswith(".pdf"):
-                text = extract_text_from_pdf(f.read())
-            else:
-                text = f.read().decode("utf-8", errors="ignore")
-            # Normalize whitespace
-            text = re.sub(r"\s+", " ", text).strip()
-            docs.append(text)
-        st.success(f"Loaded {len(docs)} file(s). Building index…")
-        vectorizer, X = build_tfidf_index(docs)
-        st.session_state["notes_index"] = (vectorizer, X, docs, names)
-
-    q = st.text_input("Search your notes (keywords or short phrase)")
-    if q and "notes_index" in st.session_state:
-        vectorizer, X, docs, names = st.session_state["notes_index"]
-        results = top_k_similar(q, vectorizer, X, docs, k=5)
-        st.write("### Top matches")
-        for i, score, chunk in results:
-            with st.expander(f"{names[i]} — similarity {score:.2f}"):
-                st.write(textwrap.fill(chunk[:2000], 100))
-    elif q:
-        st.info("Upload notes first to enable search.")
-
-# -----------------------------
-# Tab 2: Opening Explorer
-# -----------------------------
+# =====================================================
+# 🧭 TAB 2: Opening Explorer (Phase 1)
+# =====================================================
 with TAB2:
-    st.subheader("Opening Explorer lookup (Lichess)")
-    st.caption("Enter moves (SAN like 'e4 e5 Nf3 Nc6' or full '1.e4 e5 2.Nf3 Nc6'). We'll query Masters and/or Lichess DB.")
+    st.header("🧭 Opening Explorer (Lichess DB)")
+    st.markdown("Query real master games to explore the best moves in any opening.")
+    fen_input = st.text_input("Enter FEN or starting move (e.g., e4 e5 Nf3 Nc6 Bb5)")
+    if st.button("🔍 Query Lichess Opening Explorer"):
+        if fen_input.strip():
+            url = f"https://explorer.lichess.ovh/master?fen={fen_input}"
+            try:
+                data = requests.get(url).json()
+                st.subheader("Masters DB")
+                for move in data.get("moves", []):
+                    st.write(f"**{move['san']}** — {move['white']} wins | {move['draws']} draws | {move['black']} losses")
+            except Exception as e:
+                st.error("Error fetching data from Lichess. Check your input.")
+        else:
+            st.warning("Enter a valid move or FEN.")
 
-    moves_input = st.text_input("Moves (SAN/notation)", value="e4 e5 Nf3 Nc6")
-    col_a, col_b = st.columns([1,1])
-
-    with col_a:
-        if st.button("Compute FEN & Show Board", use_container_width=True):
-            fen = fen_from_moves(moves_input)
-            if not fen:
-                st.error("Couldn't parse moves. Try simple SAN like 'e4 e5 Nf3 Nc6'.")
-            else:
-                board = chess.Board(fen)
-                render_board_svg(board)
-                st.code(fen, language="text")
-                st.session_state["last_fen"] = fen
-
-    with col_b:
-        if st.button("Query Opening Explorer", use_container_width=True):
-            fen = st.session_state.get("last_fen") or fen_from_moves(moves_input)
-            if not fen:
-                st.error("Couldn't parse moves — no FEN to query.")
-            else:
-                cols = st.columns(1)
-                with st.spinner("Contacting Lichess Explorer…"):
-                    blocks = []
-                    if use_masters:
-                        try:
-                            data_m = fetch_lichess_explorer("/masters", {"fen": fen})
-                            blocks.append(("Masters DB", data_m))
-                        except Exception as e:
-                            st.warning(f"Masters query failed: {e}")
-                    if use_lichess:
-                        try:
-                            data_l = fetch_lichess_explorer("/lichess", {
-                                "fen": fen,
-                                "speeds": ",".join(speeds) if speeds else None,
-                                "ratings": ",".join(ratings) if ratings else None,
-                                "topGames": 0,
-                            })
-                            blocks.append(("Lichess DB", data_l))
-                        except Exception as e:
-                            st.warning(f"Lichess query failed: {e}")
-
-                for title, data in blocks:
-                    st.write(f"### {title}")
-                    # Show top reply moves with stats if present
-                    moves = data.get("moves", [])
-                    if not moves:
-                        st.info("No moves found for this position.")
-                        continue
-                    for m in moves[:12]:
-                        san = m.get("san") or m.get("uci")
-                        white = m.get("white", 0)
-                        draws = m.get("draws", 0)
-                        black = m.get("black", 0)
-                        total = max(1, white + draws + black)
-                        w = 100.0 * white/total
-                        d = 100.0 * draws/total
-                        b = 100.0 * black/total
-                        st.write(f"**{san}** — {total} games  |  W {w:.1f}%  D {d:.1f}%  B {b:.1f}%")
-
-# -----------------------------
-# Tab 3: Coach Tips
-# -----------------------------
+# =====================================================
+# 💡 TAB 3: Coach Tips (Phase 1 AI)
+# =====================================================
 with TAB3:
-    st.subheader("Quick practical tips")
-    st.caption("Get quick reminders tailored by time control, level, and phase. Optional LLM if API key is set.")
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        time_control = st.selectbox("Time control", ["bullet","blitz","rapid","classical"], index=2)
-    with col2:
-        level = st.selectbox("Typical student level", ["U1000","1000-1400","1400-1800","1800-2200","2200+"], index=1)
-    with col3:
-        phase = st.selectbox("Phase", ["opening","middlegame","endgame"])    
+    st.header("💡 AI Coaching Tips Generator")
+    st.markdown("Get position- and rating-specific training suggestions.")
 
-    def rules_based_tips(tc, lvl, ph):
-        tips = []
-        if ph == "opening":
-            tips += [
-                "Control the center with pawns (e4/d4) or pieces; develop knights before bishops.",
-                "Castle early; connect rooks by move 12–15.",
-                "Don't hunt pawns—complete development first.",
-            ]
-            if lvl in ("U1000","1000-1400"):
-                tips += ["Avoid moving the same piece twice without reason.", "No early queen adventures—tempo matters!"]
-        if ph == "middlegame":
-            tips += ["Identify the worst placed piece and improve it.", "Create threats aligned with your plan, not random tactics."]
-            if tc in ("bullet","blitz"):
-                tips += ["Favor simple, safe plans over long calculations.", "Use premoves only in forced recaptures."]
-        if ph == "endgame":
-            tips += ["Activate the king; passed pawns must be pushed (safely).", "Rook behind passed pawns—yours or theirs."]
-            if lvl in ("1000-1400","1400-1800"):
-                tips += ["Basic mates: KQ vs K, KR vs K, KBB vs K. Drill them."]
-        return tips
+    time_control = st.selectbox("Time Control", ["Blitz", "Rapid", "Classical"])
+    rating_band = st.selectbox("Player Rating Range", ["<1000", "1000–1500", "1500–2000", "2000+"])
+    phase = st.selectbox("Game Phase", ["Opening", "Middlegame", "Endgame"])
 
-    base_tips = rules_based_tips(time_control, level, phase)
-    if not openai_api_key:
-        st.write("### Tips")
-        for t in base_tips:
-            st.write(f"• {t}")
-    else:
-        try:
-            # Optional: enhance tips with an LLM (OpenAI). Minimal inline call to avoid extra deps.
-            from openai import OpenAI
+    if st.button("🧠 Generate Tips"):
+        base_tips = {
+            "Opening": ["Develop pieces early", "Control the center", "Castle early"],
+            "Middlegame": ["Find your worst piece and improve it", "Look for tactics", "Create weaknesses in opponent's camp"],
+            "Endgame": ["Activate your king", "Push passed pawns", "Simplify when ahead"]
+        }[phase]
+
+        tips = "\n".join(f"• {tip}" for tip in base_tips)
+        st.markdown(f"### 📋 Baseline Tips for {phase}")
+        st.write(tips)
+
+        if openai_api_key:
             client = OpenAI(api_key=openai_api_key)
             prompt = (
-                "You are a concise chess coach. Combine these baseline tips with 3 additional, specific cues "
-                f"for {time_control}, level {level}, phase {phase}. Bullet list, 8 items max.\nBaseline: "
-                + " | ".join(base_tips)
+                f"You are a concise chess coach. Give 3 practical tips for a {rating_band} player "
+                f"playing a {time_control} {phase}. Base ideas: {', '.join(base_tips)}"
             )
-            with st.spinner("Asking LLM for refinements…"):
-                resp = client.chat.completions.create(
+            try:
+                response = client.chat.completions.create(
                     model="gpt-4o-mini",
-                    messages=[{"role":"user","content":prompt}],
-                    temperature=0.4,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.5,
                 )
-            enhanced = resp.choices[0].message.content.strip()
-            st.write("### Tips")
-            st.write(enhanced)
-        except Exception as e:
-            st.warning(f"LLM enhancement failed, falling back to rule-based. ({e})")
-            for t in base_tips:
-                st.write(f"• {t}")
+                st.markdown("### 💬 AI-Enhanced Coaching Tips")
+                st.info(response.choices[0].message.content.strip())
+            except Exception as e:
+                st.error(f"API error: {e}")
+        else:
+            st.warning("Enter your OpenAI key in the sidebar to enhance with AI tips.")
 
-# -----------------------------
-# Tab 4: Board / PGN tools
-# -----------------------------
+# =====================================================
+# 🧪 TAB 4: Board / PGN Viewer (Phase 1)
+# =====================================================
 with TAB4:
-    st.subheader("Load a PGN and step through moves")
-    pgn_file = st.file_uploader("Upload PGN", type=["pgn"], accept_multiple_files=False, key="pgn")
-    if pgn_file:
-        try:
-            game = chess.pgn.read_game(io.StringIO(pgn_file.read().decode("utf-8", errors="ignore")))
-            board = game.board()
-            move_list = list(game.mainline_moves())
-            idx = st.number_input("Move index", 0, len(move_list), 0, 1)
-            for i, mv in enumerate(move_list[:idx]):
-                board.push(mv)
-            render_board_svg(board, lastmove=move_list[idx-1] if idx>0 else None)
-            if game.headers:
-                white = game.headers.get("White","?")
-                black = game.headers.get("Black","?")
-                result = game.headers.get("Result","?")
-                st.caption(f"{white} vs {black} — {result}")
-        except Exception as e:
-            st.error(f"PGN parse failed: {e}")
+    st.header("🧪 Chessboard & FEN Viewer")
+    fen = st.text_input("Enter FEN to display a position", value="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+    try:
+        board = chess.Board(fen)
+        st.write("### Current Position:")
+        components.html(chess.svg.board(board), height=350)
+    except Exception:
+        st.error("Invalid FEN format.")
 
-# -----------------------------
-# Footer
-# -----------------------------
-st.markdown(
-    """
-    <hr/>
-    <p style='font-size:0.9em;opacity:0.8;'>
-    Data sources: Lichess Opening Explorer (masters & lichess DB). Board rendering via python-chess.
-    </p>
-    """,
-    unsafe_allow_html=True,
-)
+# =====================================================
+# 🧍 TAB 5: Students & Repertoires (Phase 2)
+# =====================================================
+with TAB5:
+    st.header("🎓 Student Profiles and Openings")
+    init_db()
+
+    # --- Add new student
+    with st.expander("➕ Add New Student", expanded=False):
+        with st.form("add_student_form"):
+            name = st.text_input("Full Name")
+            rating = st.number_input("Rating", min_value=0, max_value=3000, step=50)
+            focus = st.text_input("Focus Area (e.g., Openings, Endgames)")
+            goals = st.text_area("Goals / Notes")
+            submitted = st.form_submit_button("Add Student")
+            if submitted and name.strip():
+                add_student(name, rating, focus, goals)
+                st.success(f"✅ Added {name}")
+                st.rerun()
+
+    st.divider()
+    st.markdown("### 🧾 Existing Students")
+
+    students = get_students()
+    if not students:
+        st.info("No students yet. Add one above.")
+    else:
+        for sid, name, rating, focus, goals, created in students:
+            with st.expander(f"🎓 {name} | Rating: {rating or 'Unrated'}", expanded=False):
+                st.markdown(f"**🧩 Focus Area:** {focus or '—'}")
+                st.markdown(f"**🎯 Goals:** {goals or '—'}")
+                st.caption(f"🕒 Added on {created}")
+
+                # Add repertoire
+                with st.form(f"add_rep_{sid}"):
+                    st.markdown("##### ➕ Add Opening / Repertoire")
+                    rname = st.text_input("Opening Name", key=f"name_{sid}")
+                    fen = st.text_input("FEN Position", key=f"fen_{sid}")
+                    notes = st.text_area("Notes", key=f"notes_{sid}", placeholder="Coaching notes or ideas...")
+                    addrep = st.form_submit_button("💾 Save Opening")
+                    if addrep and rname.strip() and fen.strip():
+                        add_repertoire(sid, rname, fen, notes)
+                        st.success(f"✅ Added {rname} for {name}")
+                        st.rerun()
+
+                # Display saved repertoires
+                repertoires = get_repertoires(sid)
+                if repertoires:
+                    st.markdown("#### 📘 Repertoires")
+                    for rid, rname, fen, notes, created in repertoires:
+                        st.markdown(f"**♟️ {rname}** — *{created}*")
+                        st.caption(f"FEN: `{fen}`")
+                        if notes:
+                            st.write(notes)
+                        try:
+                            board = chess.Board(fen)
+                            svg = chess.svg.board(board)
+                            components.html(svg, height=350)
+                        except Exception:
+                            st.error("Invalid FEN.")
+
+                        # --- AI Analyze button
+                        if st.button(f"🔍 Analyze {rname}", key=f"analyze_{rid}"):
+                            st.info("Analyzing position...")
+                            best_move, eval_data = analyze_fen(fen)
+                            if not best_move:
+                                st.error("Engine failed.")
+                            else:
+                                st.success(f"**Best Move:** {best_move}")
+                                st.caption(f"**Evaluation:** {eval_data}")
+                                if openai_api_key:
+                                    explanation = explain_move(openai_api_key, best_move, eval_data, fen, rating or 1500)
+                                    st.info(explanation)
+                                else:
+                                    st.warning("Enter API key to enable AI explanation.")
+
+                        if st.button(f"🗑️ Delete {rname}", key=f"delrep_{rid}"):
+                            delete_repertoire(rid)
+                            st.warning(f"Deleted {rname}")
+                            st.rerun()
+                else:
+                    st.info("No openings saved yet.")
+
+                if st.button(f"🗑️ Delete Student {name}", key=f"delstudent_{sid}"):
+                    delete_student(sid)
+                    st.warning(f"Deleted {name}")
+                    st.rerun()
+
+# =====================================================
+# 📘 TAB 6: About
+# =====================================================
+with TAB6:
+    st.markdown("""
+    ## ♟️ Chess Coach Copilot  
+    - **Phase 1:** Openings, Tips, and Board Analysis  
+    - **Phase 2:** Students, Repertoires, and AI Integration  
+    - **Phase 3:** Semantic Search & Lesson Generator (coming soon)
+
+    🧠 Powered by:
+    - [Streamlit](https://streamlit.io)
+    - [Stockfish](https://stockfishchess.org)
+    - [OpenAI GPT-4o](https://openai.com)
+    - [Lichess Database](https://lichess.org)
+    """)
+    
+    
+# =====================================================
+# 📖 TAB 7: AI Lesson Planner
+# =====================================================
+with TAB7:
+    st.header("📖 AI Lesson Planner")
+    st.markdown("Generate structured lesson plans for any student using AI insights.")
+
+    init_db()
+    students = get_students()
+
+    if not students:
+        st.info("No students available yet. Add them under 'Students & Repertoires'.")
+    else:
+        # Student selector
+        selected_name = st.selectbox(
+            "Select a student to generate a lesson plan:",
+            [s[1] for s in students],
+        )
+
+        if selected_name:
+            # Pull data for selected student
+            student = next(s for s in students if s[1] == selected_name)
+            sid, name, rating, focus, goals, created = student
+            reps = get_repertoires(sid)
+
+            # Display context summary
+            st.markdown(f"### 🧍 {name} (Rating: {rating or 'Unrated'})")
+            st.markdown(f"**Focus Area:** {focus or '—'}")
+            st.markdown(f"**Goals:** {goals or '—'}")
+            st.markdown(f"**Repertoires Saved:** {len(reps)}")
+
+            # Generate plan button
+            if st.button("🧠 Generate Lesson Plan"):
+                if not openai_api_key:
+                    st.warning("Enter your OpenAI API key in the sidebar first.")
+                else:
+                    try:
+                        client = OpenAI(api_key=openai_api_key)
+                        openings_summary = ", ".join([r[1] for r in reps]) if reps else "No repertoires yet"
+                        prompt = f"""
+                        You are a professional chess coach.
+                        Create a 30-minute personalized training plan for the student:
+                        - Name: {name}
+                        - Rating: {rating or 'Unrated'}
+                        - Focus area: {focus or 'General improvement'}
+                        - Goals: {goals or 'None provided'}
+                        - Repertoires: {openings_summary}
+
+                        Structure it into sections:
+                        1. Warm-up (tactics, puzzles)
+                        2. Core Study (explanation or theme)
+                        3. Practice (positions or drills)
+                        4. Feedback & Reflection
+                        Keep it motivational, concise, and actionable.
+                        """
+
+                        response = client.chat.completions.create(
+                            model="gpt-4o-mini",
+                            messages=[{"role": "user", "content": prompt}],
+                            temperature=0.6,
+                        )
+                        plan = response.choices[0].message.content.strip()
+                        st.success(f"### 📚 Lesson Plan for {name}")
+                        st.markdown(plan)
+                    except Exception as e:
+                        st.error(f"API Error: {e}")
